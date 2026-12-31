@@ -14,6 +14,10 @@ const { Plugin, finishRenderMath, loadMathJax, renderMath } = require('obsidian'
 const WRAPPER = '.canvas-path-label-wrapper';
 /** Класс элемента с формулами. */
 const OVERLAY = 'canvas-edge-latex';
+/** Класс каждой формулы внутри него. */
+const FORMULA = 'canvas-edge-latex-formula';
+/** Класс обёртки, в которой есть формулы: по нему styles.css скрывает исходный текст. */
+const DRAWN = 'has-canvas-edge-latex';
 const SOURCE = `:scope > .canvas-path-label:not(.${OVERLAY})`;
 /** Признак того, что подпись правят; на нём же построен styles.css. */
 const EDITING = '[contenteditable="true"], [contenteditable="plaintext-only"]';
@@ -54,7 +58,14 @@ function inspect(wrapper) {
   const source = wrapper.querySelector(SOURCE);
   const overlay = wrapper.querySelector(`:scope > .${OVERLAY}`);
   const label = source ? readLabel(source) : '';
-  return { source, overlay, label, math: findMath(label), isDrawn: overlay?.dataset.label === label };
+  const isDrawn = wrapper.classList.contains(DRAWN) && overlay?.dataset.label === label;
+  return { source, overlay, label, math: findMath(label), isDrawn };
+}
+
+/** Убирает формулы; снова виден исходный текст. */
+function erase(wrapper) {
+  wrapper.querySelector(`:scope > .${OVERLAY}`)?.remove();
+  wrapper.classList.toggle(DRAWN, false); // если класса нет, атрибут не перезаписывается
 }
 
 /** Содержимое подписи, в котором формулы заменены результатом MathJax. */
@@ -64,7 +75,9 @@ function typeset(label, math, doc) {
   const addText = (end) => content.append(label.slice(position, end).replace(/\\\$/g, '$'));
   for (const { start, end, tex, display } of math) {
     addText(start);
-    content.append(renderMath(tex, display));
+    const formula = renderMath(tex, display);
+    formula.classList.add(FORMULA);
+    content.append(formula);
     position = end;
   }
   addText(label.length);
@@ -80,40 +93,40 @@ function copyAppearance(source, overlay) {
 
 module.exports = class CanvasEdgeLatexPlugin extends Plugin {
   onload() {
-    this.roots = new WeakSet();
     this.observer = new MutationObserver((records) => this.onMutations(records));
     this.register(() => this.removeAll());
-
-    const scan = () => this.scan();
-    this.registerEvent(this.app.workspace.on('layout-change', scan));
-    this.registerEvent(this.app.workspace.on('active-leaf-change', scan));
-    this.app.workspace.onLayoutReady(scan);
+    this.registerEvent(this.app.workspace.on('window-open', ({ doc }) => this.watch(doc)));
+    this.app.workspace.onLayoutReady(() => this.documents().forEach((doc) => this.watch(doc)));
   }
 
-  /** Начинает следить за вновь открытыми холстами. */
-  scan() {
+  /** Документы всех окон Obsidian: главного и отдельных. */
+  documents() {
+    const { workspace } = this.app;
+    const documents = new Set([workspace.containerEl.ownerDocument]);
+    workspace.iterateAllLeaves(({ view }) => documents.add(view.containerEl.ownerDocument));
+    return documents;
+  }
+
+  /**
+   * Следит за окном целиком, а не за вкладками с холстами: другие плагины показывают холст
+   * внутри заметки и внутри карточки другого холста.
+   */
+  watch(doc) {
     if (!this.observer) return;
-    for (const leaf of this.app.workspace.getLeavesOfType('canvas')) {
-      const root = leaf.view.containerEl;
-      if (leaf.isDeferred || this.roots.has(root)) continue;
-      this.roots.add(root);
-      this.observer.observe(root, { childList: true, subtree: true });
-      this.update(root.querySelectorAll(WRAPPER));
-    }
+    this.observer.observe(doc.body, { childList: true, subtree: true });
+    this.update(doc.querySelectorAll(WRAPPER));
   }
 
   onMutations(records) {
     const wrappers = new Set();
     for (const { target, addedNodes } of records) {
-      const element = target.nodeType === 1 ? target : target.parentElement;
-      if (!element || element.closest('.canvas-node')) continue; // содержимое карточек
-      const wrapper = element.closest(WRAPPER);
+      const wrapper = (target.nodeType === 1 ? target : target.parentElement)?.closest(WRAPPER);
       if (wrapper) {
         wrappers.add(wrapper);
         continue;
       }
       for (const node of addedNodes) {
-        if (node.nodeType !== 1 || node.matches('.canvas-node')) continue;
+        if (node.nodeType !== 1) continue;
         if (node.matches(WRAPPER)) wrappers.add(node);
         else for (const inner of node.querySelectorAll(WRAPPER)) wrappers.add(inner);
       }
@@ -138,7 +151,7 @@ module.exports = class CanvasEdgeLatexPlugin extends Plugin {
       // ничего не делается. Её конец виден по атрибуту contenteditable.
       if (source.matches(EDITING)) continue;
 
-      if (!math.length) overlay?.remove();
+      if (!math.length) erase(wrapper);
       else if (isDrawn) copyAppearance(source, overlay);
       else outdated.push(wrapper);
     }
@@ -151,15 +164,16 @@ module.exports = class CanvasEdgeLatexPlugin extends Plugin {
 
     for (const wrapper of wrappers) {
       // За время загрузки подпись могли изменить, поэтому её состояние читается заново.
-      const { source, overlay, label, math, isDrawn } = inspect(wrapper);
+      const { source, label, math, isDrawn } = inspect(wrapper);
       if (!math.length || isDrawn || source.matches(EDITING)) continue;
-      overlay?.remove(); // если MathJax не справится, останется виден исходный текст
+      erase(wrapper); // если MathJax не справится, останется виден исходный текст
       try {
         const next = wrapper.ownerDocument.createElement('div');
         next.dataset.label = label;
         next.append(typeset(label, math, wrapper.ownerDocument));
         copyAppearance(source, next);
         source.after(next);
+        wrapper.classList.add(DRAWN);
       } catch (error) {
         const report = (reason) => console.error('Canvas Edge LaTeX:', label, reason);
         // MathJax догружает шрифты и пакеты по мере надобности и тогда просит повторить вызов.
@@ -173,12 +187,6 @@ module.exports = class CanvasEdgeLatexPlugin extends Plugin {
   removeAll() {
     this.observer.disconnect();
     this.observer = null;
-    for (const { view } of this.app.workspace.getLeavesOfType('canvas')) {
-      // Подписи вне экрана холст может держать вне документа, поэтому обходятся и сами стрелки.
-      const edges = Array.from(view.canvas?.edges?.values() ?? []);
-      for (const root of [view.containerEl, ...edges.map((edge) => edge.labelElement?.wrapperEl)]) {
-        root?.querySelectorAll(`.${OVERLAY}`).forEach((overlay) => overlay.remove());
-      }
-    }
+    for (const doc of this.documents()) doc.querySelectorAll(WRAPPER).forEach(erase);
   }
 };

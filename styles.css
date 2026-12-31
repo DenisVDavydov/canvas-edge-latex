@@ -1,13 +1,15 @@
 /*
  * В обёртке подписи лежат два элемента: .canvas-path-label с исходным текстом
  * и .canvas-edge-latex с формулами. Одновременно виден только один из них.
+ * Пока формулы есть, main.js держит на обёртке класс .has-canvas-edge-latex.
  */
 
 /*
  * Покой: исходный текст скрыт и не занимает места. Свойства display, visibility и white-space
  * не меняются намеренно: от них зависят фокус и innerText, по которым Obsidian правит подпись.
  */
-.canvas-path-label:not([contenteditable="true"], [contenteditable="plaintext-only"]):has(+ .canvas-edge-latex) {
+.has-canvas-edge-latex
+  > .canvas-path-label:not(.canvas-edge-latex, [contenteditable="true"], [contenteditable="plaintext-only"]) {
   position: absolute;
   inset: 0;
   overflow: hidden;
@@ -25,15 +27,13 @@
   width: max-content;
   min-width: min-content; /* формула шире предельной ширины подписи раздвигает её */
   white-space: pre-wrap;
-  -webkit-user-select: none;
-  user-select: none;
 }
 
-.canvas-path-label.canvas-edge-latex mjx-container {
+.canvas-path-label.canvas-edge-latex .canvas-edge-latex-formula {
   overflow: visible;
   pointer-events: none; /* щелчок по формуле достаётся подписи, а не меню MathJax */
 }
 
-.canvas-path-label.canvas-edge-latex mjx-container[display="true"] {
+.canvas-path-label.canvas-edge-latex .canvas-edge-latex-formula[display="true"] {
   margin: 0;
 }

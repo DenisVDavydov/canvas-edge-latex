@@ -1,9 +1,9 @@
 {
   "id": "canvas-edge-latex",
   "name": "Canvas Edge LaTeX",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "minAppVersion": "1.1.9",
   "description": "Рисует формулы LaTeX в подписях стрелок на холсте Canvas.",
-  "author": "Денис Давыдов и Клод",
+  "author": "Денис Давыдов",
   "isDesktopOnly": false
 }
