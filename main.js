@@ -6,6 +6,9 @@
  * Плагин не меняет исходный текст подписи ни на экране, ни в файле .canvas.
  * Рядом с подписью он создаёт второй элемент, где вместо $…$ стоят формулы,
  * а styles.css показывает один из двух: формулы в покое, исходный текст при правке.
+ *
+ * При правке подписи курсор встаёт туда, где щёлкнули, $ берёт выделенное в знаки формулы,
+ * Tab и Shift+Tab открывают соседнюю подпись, Escape заканчивает правку.
  */
 
 const { Plugin, finishRenderMath, loadMathJax, renderMath } = require('obsidian');
@@ -21,6 +24,8 @@ const DRAWN = 'has-canvas-edge-latex';
 const SOURCE = `:scope > .canvas-path-label:not(.${OVERLAY})`;
 /** Признак того, что подпись правят; на нём же построен styles.css. */
 const EDITING = '[contenteditable="true"], [contenteditable="plaintext-only"]';
+/** Подписи, центры которых по высоте ближе этого (в единицах холста), стоят в одной строке. */
+const ROW_HEIGHT = 40;
 
 /**
  * Синтаксис как в заметках; границы строчной формулы определяются по правилам Pandoc:
@@ -40,6 +45,18 @@ function findMath(label) {
     tex: (match[1] ?? match[2] ?? '').trim(),
     display: match[1] !== undefined,
   })).filter(({ tex }) => tex);
+}
+
+/** Участки подписи по порядку: текст и формулы через один; у текста нет tex. */
+function splitLabel(label) {
+  const parts = [];
+  let position = 0;
+  for (const formula of findMath(label)) {
+    parts.push({ start: position, end: formula.start }, formula);
+    position = formula.end;
+  }
+  parts.push({ start: position, end: label.length });
+  return parts;
 }
 
 /** Текст подписи. Перевод строки после правки хранится как <br> или отдельный <div>. */
@@ -68,19 +85,18 @@ function erase(wrapper) {
   wrapper.classList.toggle(DRAWN, false); // если класса нет, атрибут не перезаписывается
 }
 
-/** Содержимое подписи, в котором формулы заменены результатом MathJax. */
-function typeset(label, math, doc) {
+/** Содержимое подписи, в котором формулы заменены результатом MathJax: по узлу на участок. */
+function typeset(label, doc) {
   const content = doc.createDocumentFragment();
-  let position = 0;
-  const addText = (end) => content.append(label.slice(position, end).replace(/\\\$/g, '$'));
-  for (const { start, end, tex, display } of math) {
-    addText(start);
-    const formula = renderMath(tex, display);
-    formula.classList.add(FORMULA);
-    content.append(formula);
-    position = end;
+  for (const { start, end, tex, display } of splitLabel(label)) {
+    if (tex) {
+      const formula = renderMath(tex, display);
+      formula.classList.add(FORMULA);
+      content.append(formula);
+    } else {
+      content.append(label.slice(start, end).replace(/\\\$/g, '$'));
+    }
   }
-  addText(label.length);
   return content;
 }
 
@@ -91,8 +107,86 @@ function copyAppearance(source, overlay) {
   if (overlay.style.cssText !== source.style.cssText) overlay.style.cssText = source.style.cssText;
 }
 
+/**
+ * Место в тексте подписи, по которому щёлкнули: [начало, конец].
+ * В тексте это промежуток между буквами, в формуле — весь её код без знаков $.
+ */
+function locate(overlay, label, x, y) {
+  const doc = overlay.ownerDocument;
+  const range = doc.createRange();
+  const nodes = Array.from(overlay.childNodes);
+  const rects = nodes.map((node) => {
+    range.selectNode(node);
+    return Array.from(range.getClientRects());
+  });
+  const distances = rects.map((list) =>
+    Math.min(
+      ...list.map(({ left, right, top, bottom }) =>
+        Math.hypot(Math.max(left - x, 0, x - right), Math.max(top - y, 0, y - bottom)),
+      ),
+    ),
+  );
+  const nearest = distances.indexOf(Math.min(...distances));
+  const { start, end, tex } = splitLabel(label)[nearest];
+  if (tex) {
+    const code = label.indexOf(tex, start);
+    return [code, code + tex.length];
+  }
+
+  const node = nodes[nearest];
+  const caret = doc.caretRangeFromPoint(x, y);
+  let offset = caret?.startOffset;
+  if (caret?.startContainer !== node) {
+    const isBefore = x - rects[nearest][0].left < rects[nearest].at(-1).right - x;
+    offset = isBefore ? 0 : node.length;
+  }
+  // На экране вместо \$ стоит один знак, в исходном тексте — два.
+  const typed = label.slice(start, end).match(/\\\$|[^]/g) ?? [];
+  const position = start + typed.slice(0, offset).join('').length;
+  return [position, position];
+}
+
+/** Выделяет участок текста в поле подписи; при совпадении границ просто ставит курсор. */
+function select(source, label, [start, end]) {
+  // Перевод строки в поле бывает символом, <br> или <div>, поэтому счёт идёт без переводов.
+  const places = [];
+  const walker = source.ownerDocument.createTreeWalker(source, 4 /* NodeFilter.SHOW_TEXT */);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    for (let i = 0; i < node.length; i++) if (node.data[i] !== '\n') places.push([node, i]);
+  }
+  const toPlace = (position) => {
+    const count = label.slice(0, position).replace(/\n/g, '').length;
+    const isLineStart = position === 0 || label[position - 1] === '\n';
+    if (isLineStart && count < places.length) return places[count];
+    const [node, offset] = places[count - 1];
+    return [node, offset + 1];
+  };
+  source.ownerDocument.getSelection().setBaseAndExtent(...toPlace(start), ...toPlace(end));
+}
+
+/** Поле подписи, которое сейчас правят, если событие пришло из него. */
+function editedField({ target }) {
+  const source = target.closest?.(`.canvas-path-label:not(.${OVERLAY})`);
+  return source?.matches(EDITING) ? source : null;
+}
+
+/** Стрелки в порядке чтения их подписей: сверху вниз, в одной строке слева направо. */
+function inReadingOrder(edges) {
+  const labels = edges.map((edge) => ({ edge, center: edge.getCenter() }));
+  labels.sort((a, b) => a.center.y - b.center.y);
+  let row = -Infinity;
+  for (const item of labels) {
+    if (item.center.y - row > ROW_HEIGHT) row = item.center.y;
+    item.row = row;
+  }
+  labels.sort((a, b) => a.row - b.row || a.center.x - b.center.x);
+  return labels.map(({ edge }) => edge);
+}
+
 module.exports = class CanvasEdgeLatexPlugin extends Plugin {
   onload() {
+    this.watched = new WeakSet();
     this.observer = new MutationObserver((records) => this.onMutations(records));
     this.register(() => this.removeAll());
     this.registerEvent(this.app.workspace.on('window-open', ({ doc }) => this.watch(doc)));
@@ -112,8 +206,12 @@ module.exports = class CanvasEdgeLatexPlugin extends Plugin {
    * внутри заметки и внутри карточки другого холста.
    */
   watch(doc) {
-    if (!this.observer) return;
+    if (!this.observer || this.watched.has(doc)) return;
+    this.watched.add(doc);
     this.observer.observe(doc.body, { childList: true, subtree: true });
+    this.registerDomEvent(doc, 'click', (event) => this.onClick(event), true);
+    this.registerDomEvent(doc, 'keydown', (event) => this.onKeydown(event), true);
+    this.registerDomEvent(doc, 'beforeinput', (event) => this.onBeforeInput(event), true);
     this.update(doc.querySelectorAll(WRAPPER));
   }
 
@@ -139,7 +237,7 @@ module.exports = class CanvasEdgeLatexPlugin extends Plugin {
     if (!this.observer) return;
     const outdated = [];
     for (const wrapper of wrappers) {
-      const { source, overlay, math, isDrawn } = inspect(wrapper);
+      const { source, overlay, label, math, isDrawn } = inspect(wrapper);
       if (!source) continue;
       this.observer.observe(source, {
         childList: true,
@@ -148,8 +246,11 @@ module.exports = class CanvasEdgeLatexPlugin extends Plugin {
         attributeFilter: ['class', 'style', 'contenteditable'],
       });
       // Изменения рядом с полем ввода дробят историю отмены (Ctrl+Z), поэтому во время правки
-      // ничего не делается. Её конец виден по атрибуту contenteditable.
-      if (source.matches(EDITING)) continue;
+      // ставится только курсор. Начало и конец правки видны по атрибуту contenteditable.
+      if (source.matches(EDITING)) {
+        this.placeCaret(source, label);
+        continue;
+      }
 
       if (!math.length) erase(wrapper);
       else if (isDrawn) copyAppearance(source, overlay);
@@ -170,7 +271,7 @@ module.exports = class CanvasEdgeLatexPlugin extends Plugin {
       try {
         const next = wrapper.ownerDocument.createElement('div');
         next.dataset.label = label;
-        next.append(typeset(label, math, wrapper.ownerDocument));
+        next.append(typeset(label, wrapper.ownerDocument));
         copyAppearance(source, next);
         source.after(next);
         wrapper.classList.add(DRAWN);
@@ -182,6 +283,114 @@ module.exports = class CanvasEdgeLatexPlugin extends Plugin {
       }
     }
     await finishRenderMath();
+  }
+
+  /**
+   * Щелчок, который открывает правку, Obsidian переводит в место исходного текста под указателем.
+   * Но щёлкали по формулам, а исходный текст лежит под ними иначе. Поэтому место находится
+   * заранее, пока формулы видны, а курсор переставляется, как только откроется правка.
+   */
+  onClick(event) {
+    this.clicked = null;
+    this.closing = null;
+    const wrapper = event.target.closest?.(WRAPPER);
+    if (!wrapper) return;
+    const { source, overlay, label, isDrawn } = inspect(wrapper);
+    if (!isDrawn || source.matches(EDITING)) return;
+    const place = locate(overlay, label, event.clientX, event.clientY);
+    this.clicked = { source, label, place };
+  }
+
+  placeCaret(source, label) {
+    const { clicked } = this;
+    if (clicked?.source !== source) return; // правку открыл не щелчок по формулам
+    this.clicked = null;
+    if (clicked.label === label) select(source, label, clicked.place);
+  }
+
+  onKeydown(event) {
+    const isTab = event.key === 'Tab';
+    if (!isTab && event.key !== 'Escape') return;
+    if (event.defaultPrevented || event.isComposing) return;
+    if (event.ctrlKey || event.altKey || event.metaKey) return;
+    const source = editedField(event);
+    const edge = source && this.findEdge(source);
+    if (!edge) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.closing = null;
+    if (isTab) {
+      this.editNeighbour(edge, event.shiftKey ? -1 : 1);
+    } else {
+      edge.labelElement.blur();
+      edge.canvas.wrapperEl.focus({ preventScroll: true }); // клавиши снова достаются холсту
+    }
+  }
+
+  /**
+   * $ при выделенном тексте берёт его в знаки формулы; второе нажатие даст $$…$$.
+   * Бывает, что выделенное хотят не обернуть, а заменить, и набирают «$x$» поверх него.
+   * Закрывающий $ тогда уже стоит, поэтому набранный перед ним $ только переступает через него.
+   */
+  onBeforeInput(event) {
+    if (event.inputType !== 'insertText' || event.data !== '$' || event.defaultPrevented) return;
+    if (!editedField(event)) return;
+    const doc = event.target.ownerDocument;
+    const selection = doc.getSelection();
+    const [, before, body, after] = /^(\s*)([^]*?)(\s*)$/.exec(selection.toString());
+    if (body) {
+      event.preventDefault();
+      // Вставка командой отменяется по Ctrl+Z за один раз.
+      doc.execCommand('insertText', false, `${before}$${body}$${after}`);
+      const { focusNode, focusOffset } = selection;
+      const end = focusOffset - after.length - 1;
+      const start = end - body.length;
+      if (focusNode.data?.slice(start, end) !== body) return;
+      selection.setBaseAndExtent(focusNode, start, focusNode, end);
+      this.closing = { node: focusNode, text: focusNode.data.slice(end) };
+      return;
+    }
+    const { closing } = this;
+    const { focusNode, focusOffset } = selection;
+    if (!closing?.text.startsWith('$') || closing.node !== focusNode) return;
+    if (!selection.isCollapsed || focusNode.data.slice(focusOffset) !== closing.text) return;
+    event.preventDefault();
+    selection.collapse(focusNode, focusOffset + 1);
+    closing.text = closing.text.slice(1);
+  }
+
+  /**
+   * Стрелка, подпись которой правят. Холст и его стрелки не описаны в API Obsidian,
+   * поэтому ими пользуются только клавиши Tab и Escape; формулы рисуются без них.
+   */
+  findEdge(source) {
+    const edges = [];
+    this.app.workspace.iterateAllLeaves(({ view }) => {
+      if (view.canvas?.edges instanceof Map) edges.push(...view.canvas.edges.values());
+    });
+    return edges.find(({ labelElement }) => labelElement?.wrapperEl === source.parentElement);
+  }
+
+  /** Открывает следующую (step = 1) или предыдущую (step = -1) подпись того же холста. */
+  editNeighbour(edge, step) {
+    const { canvas } = edge;
+    const isShown = ({ label, labelElement }) => label && labelElement?.wrapperEl.offsetParent;
+    const edges = inReadingOrder(
+      Array.from(canvas.edges.values()).filter((other) => other === edge || isShown(other)),
+    );
+    const next = edges[(edges.indexOf(edge) + step + edges.length) % edges.length];
+    if (next === edge) return;
+    edge.labelElement.blur();
+    canvas.selectOnly(next);
+    next.editLabel();
+    const { x, y } = next.getCenter();
+    const { offsetWidth, offsetHeight } = next.labelElement.textareaEl;
+    canvas.panIntoView({
+      minX: x - offsetWidth / 2,
+      minY: y - offsetHeight / 2,
+      maxX: x + offsetWidth / 2,
+      maxY: y + offsetHeight / 2,
+    });
   }
 
   removeAll() {
